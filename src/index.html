@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>LexAI Uzbekistan — O'zbekiston Qonunchiligi AI</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Inter', sans-serif; }
+    .prose p { margin-bottom: 0.65rem; line-height: 1.65; }
+    .prose ul { list-style-type: disc; padding-left: 1.4rem; margin-bottom: 0.65rem; }
+    .prose ol { list-style-type: decimal; padding-left: 1.4rem; margin-bottom: 0.65rem; }
+    .prose strong { color: #1e293b; font-weight: 600; }
+    .prose code { background: #f1f5f9; color: #4f46e5; padding: 0.15rem 0.4rem; border-radius: 0.375rem; font-size: 0.85em; }
+    .prose pre { background: #0f172a; color: #f8fafc; padding: 1rem; border-radius: 0.75rem; overflow-x: auto; margin: 0.75rem 0; }
+    .prose pre code { background: transparent; color: inherit; padding: 0; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased selection:bg-indigo-100 selection:text-indigo-700 overflow-hidden">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+    const STARTER_CARDS = [
+      {
+        title: "1-modda · Davlat suvereniteti",
+        subtitle: "O'zbekiston qanday davlat? Suveren, demokratik, huquqiy, ijtimoiy va dunyoviy...",
+        prompt: "O'zbekiston qanday davlat? 1-modda haqida batafsil ma'lumot ber"
+      },
+      {
+        title: "22-modda · Fuqarolik maqomi",
+        subtitle: "Yagona fuqarolik va fuqarolikdan mahrum qilmaslik kafolati",
+        prompt: "Fuqarolik nima va O'zbekiston Konstitutsiyasida fuqarolik haqida nima deyilgan?"
+      },
+      {
+        title: "27-modda · Miranda qoidasi",
+        subtitle: "Shaxsiy daxlsizlik va ushlash chog'ida huquqlarni tushuntirish",
+        prompt: "27-modda: Shaxsiy daxlsizlik va ushlab turish tartibi haqida ma'lumot ber"
+      },
+      {
+        title: "50-modda · Ta'lim olish huquqi",
+        subtitle: "Bepul umumiy o'rta ta'lim, maktabgacha va inklyuziv ta'lim",
+        prompt: "50-modda bo'yicha ta'lim olish huquqi va davlat kafolatlari nimalardan iborat?"
+      }
+    ];
+
+    function App() {
+      const [sidebarOpen, setSidebarOpen] = useState(() => typeof window !== "undefined" && window.innerWidth >= 768);
+      const [useLlm, setUseLlm] = useState(true); // true = Gemini AI + RAG (default), false = Toza RAG (LLMsiz)
+      const activeMode = useLlm ? "gemini" : "rag";
+
+      // Har bir rejim uchun alohida-alohida mustaqil chat oynasi holatlari
+      const [messagesByMode, setMessagesByMode] = useState({ rag: [], gemini: [] });
+      const [inputByMode, setInputByMode] = useState({ rag: "", gemini: "" });
+      const [loadingByMode, setLoadingByMode] = useState({ rag: false, gemini: false });
+      const [todayHistoryByMode, setTodayHistoryByMode] = useState({ rag: [], gemini: [] });
+      const [feedbackByMode, setFeedbackByMode] = useState({ rag: {}, gemini: {} });
+      const [pendingFeedbackByMode, setPendingFeedbackByMode] = useState({ rag: {}, gemini: {} });
+      const [reverifyingByMode, setReverifyingByMode] = useState({ rag: null, gemini: null });
+
+      const [starterCards, setStarterCards] = useState(STARTER_CARDS);
+      const [stats, setStats] = useState({
+        model_badge: "LexAI v2.0 — Konstitutsiya AI",
+        embedder: "lexai-uzbek-embedder (Fine-Tuned ⚖️)",
+        corpus_rows: 156,
+        faiss_vectors: 156
+      });
+      const [prev7DaysHistory] = useState([]);
+      const [copiedKey, setCopiedKey] = useState(null);
+
+      const pendingTimersRef = useRef({});
+      const chatEndRef = useRef(null);
+      const textareaRef = useRef(null);
+
+      const messages = messagesByMode[activeMode];
+      const input = inputByMode[activeMode];
+      const loading = loadingByMode[activeMode];
+      const todayHistory = todayHistoryByMode[activeMode];
+      const feedback = feedbackByMode[activeMode];
+      const pendingFeedback = pendingFeedbackByMode[activeMode];
+      const reverifyingIdx = reverifyingByMode[activeMode];
+
+      const setInput = (val) => {
+        setInputByMode(prev => ({ ...prev, [activeMode]: val }));
+      };
+
+      useEffect(() => {
+        fetch("/api/stats")
+          .then(r => r.json())
+          .then(data => {
+            setStats(data);
+            if (data.starters && data.starters.length > 0) {
+              setStarterCards(data.starters);
+            }
+          })
+          .catch(() => {});
+      }, []);
+
+      useEffect(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, [messages, loading, activeMode]);
+
+      const adjustTextarea = (el) => {
+        if (!el) return;
+        el.style.height = "auto";
+        el.style.height = Math.min(el.scrollHeight, 150) + "px";
+      };
+
+      const sendMessage = async (questionText) => {
+        const targetMode = activeMode;
+        const targetUseLlm = useLlm;
+        const q = (questionText ?? inputByMode[targetMode]).trim();
+        if (!q || loadingByMode[targetMode]) return;
+
+        setInputByMode(prev => ({ ...prev, [targetMode]: "" }));
+        if (textareaRef.current) textareaRef.current.style.height = "auto";
+
+        const updatedMessages = [...messagesByMode[targetMode], { role: "user", content: q }];
+        setMessagesByMode(prev => ({ ...prev, [targetMode]: updatedMessages }));
+        setLoadingByMode(prev => ({ ...prev, [targetMode]: true }));
+
+        if (!todayHistoryByMode[targetMode].includes(q.slice(0, 38))) {
+          setTodayHistoryByMode(prev => ({
+            ...prev,
+            [targetMode]: [q.slice(0, 38), ...prev[targetMode].slice(0, 6)]
+          }));
+        }
+
+        try {
+          const res = await fetch("/api/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              question: q,
+              history: updatedMessages.slice(-5, -1).map(m => ({ role: m.role, content: m.content })),
+              top_k: 4,
+              use_llm: targetUseLlm
+            })
+          });
+          const data = await res.json();
+          setMessagesByMode(prev => ({
+            ...prev,
+            [targetMode]: [
+              ...prev[targetMode],
+              {
+                role: "assistant",
+                content: data.answer,
+                metrics: data.metrics,
+                docs: data.docs || [],
+                followups: data.followups || [],
+                question: q,
+                use_llm: targetUseLlm
+              }
+            ]
+          }));
+        } catch (err) {
+          setMessagesByMode(prev => ({
+            ...prev,
+            [targetMode]: [
+              ...prev[targetMode],
+              {
+                role: "assistant",
+                content: "⚠️ Server bilan bog'lanishda xatolik yuz berdi.",
+                metrics: null,
+                docs: [],
+                followups: []
+              }
+            ]
+          }));
+        } finally {
+          setLoadingByMode(prev => ({ ...prev, [targetMode]: false }));
+        }
+      };
+
+      const handleCopy = (text, idx) => {
+        navigator.clipboard.writeText(text);
+        const key = `${activeMode}:${idx}`;
+        setCopiedKey(key);
+        setTimeout(() => setCopiedKey(null), 1800);
+      };
+
+      const handleCancelFeedback = (idx) => {
+        const targetMode = activeMode;
+        const timerKey = `${targetMode}:${idx}`;
+        if (pendingTimersRef.current[timerKey]) {
+          clearInterval(pendingTimersRef.current[timerKey]);
+          delete pendingTimersRef.current[timerKey];
+        }
+        setPendingFeedbackByMode(prev => {
+          const modeCopy = { ...prev[targetMode] };
+          delete modeCopy[idx];
+          return { ...prev, [targetMode]: modeCopy };
+        });
+      };
+
+      const commitFeedback = async (idx, verdict, ratingValue, targetMode) => {
+        const msg = messagesByMode[targetMode]?.[idx];
+        if (!msg) return;
+
+        setFeedbackByMode(prev => ({
+          ...prev,
+          [targetMode]: { ...prev[targetMode], [idx]: { verdict, rating: ratingValue } }
+        }));
+
+        const isLowScore = verdict === "nohaq" || ratingValue <= 2;
+        if (isLowScore) {
+          setReverifyingByMode(prev => ({ ...prev, [targetMode]: idx }));
+        }
+
+        try {
+          const res = await fetch("/api/feedback", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              question: msg.question || "",
+              answer: msg.content || "",
+              verdict: isLowScore ? "nohaq" : "haqiqat",
+              rating: ratingValue
+            })
+          });
+          const data = await res.json();
+          if (data.status === "reverified" && data.corrected_answer) {
+            setMessagesByMode(prev => ({
+              ...prev,
+              [targetMode]: prev[targetMode].map((m, i) =>
+                i === idx
+                  ? { ...m, content: data.corrected_answer, reverified: true }
+                  : m
+              )
+            }));
+          }
+        } catch (err) {
+          console.error(err);
+        } finally {
+          setReverifyingByMode(prev => ({ ...prev, [targetMode]: null }));
+        }
+      };
+
+      const handleRateAnswer = (idx, verdict, ratingValue) => {
+        const targetMode = activeMode;
+        const msg = messagesByMode[targetMode]?.[idx];
+        if (!msg || reverifyingByMode[targetMode] !== null) return;
+
+        const timerKey = `${targetMode}:${idx}`;
+        if (pendingTimersRef.current[timerKey]) {
+          clearInterval(pendingTimersRef.current[timerKey]);
+        }
+
+        let seconds = 5;
+        setPendingFeedbackByMode(prev => ({
+          ...prev,
+          [targetMode]: {
+            ...prev[targetMode],
+            [idx]: { verdict, rating: ratingValue, secondsLeft: seconds }
+          }
+        }));
+
+        const interval = setInterval(() => {
+          seconds -= 1;
+          if (seconds > 0) {
+            setPendingFeedbackByMode(prev => {
+              if (!prev[targetMode]?.[idx]) return prev;
+              return {
+                ...prev,
+                [targetMode]: {
+                  ...prev[targetMode],
+                  [idx]: { ...prev[targetMode][idx], secondsLeft: seconds }
+                }
+              };
+            });
+          } else {
+            clearInterval(interval);
+            delete pendingTimersRef.current[timerKey];
+            setPendingFeedbackByMode(prev => {
+              const modeCopy = { ...prev[targetMode] };
+              delete modeCopy[idx];
+              return { ...prev, [targetMode]: modeCopy };
+            });
+            commitFeedback(idx, verdict, ratingValue, targetMode);
+          }
+        }, 1000);
+
+        pendingTimersRef.current[timerKey] = interval;
+      };
+
+      const handleNewChat = () => {
+        Object.keys(pendingTimersRef.current).forEach(k => {
+          if (k.startsWith(activeMode + ":")) {
+            clearInterval(pendingTimersRef.current[k]);
+            delete pendingTimersRef.current[k];
+          }
+        });
+        setMessagesByMode(prev => ({ ...prev, [activeMode]: [] }));
+        setFeedbackByMode(prev => ({ ...prev, [activeMode]: {} }));
+        setPendingFeedbackByMode(prev => ({ ...prev, [activeMode]: {} }));
+        setReverifyingByMode(prev => ({ ...prev, [activeMode]: null }));
+        setInputByMode(prev => ({ ...prev, [activeMode]: "" }));
+      };
+
+      return (
+        <div className="flex h-screen w-screen bg-slate-50 overflow-hidden relative">
+          {/* Mobile Drawer Overlay Backdrop */}
+          {sidebarOpen && (
+            <div
+              onClick={() => setSidebarOpen(false)}
+              className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-30 md:hidden transition-opacity"
+            />
+          )}
+
+          {/* ==================== COLLAPSIBLE SIDEBAR ==================== */}
+          <aside
+            className={`fixed md:static inset-y-0 left-0 z-40 ${
+              sidebarOpen
+                ? "w-72 translate-x-0"
+                : "-translate-x-full md:translate-x-0 md:w-0"
+            } transition-all duration-300 ease-in-out bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 overflow-hidden select-none shadow-xl md:shadow-none`}
+          >
+            <div className="p-4 flex flex-col h-full overflow-hidden">
+              {/* Brand + New Chat Button */}
+              <div className="flex items-center justify-between mb-4 px-1">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-indigo-500 flex items-center justify-center text-white font-bold shadow-sm shadow-indigo-200">
+                    ⚖️
+                  </div>
+                  <div>
+                    <div className="font-semibold text-slate-800 text-sm leading-tight">LexAI</div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setSidebarOpen(false)}
+                  title="Collapse sidebar"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M11 19l-7-7 7-7m8 14l-7-7 7-7" />
+                  </svg>
+                </button>
+              </div>
+
+              <button
+                onClick={() => {
+                  if (window.innerWidth < 768) setSidebarOpen(false);
+                  handleNewChat();
+                }}
+                className="w-full py-2.5 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white font-medium text-sm flex items-center justify-center gap-2 shadow-sm shadow-indigo-200/80 transition mb-5"
+              >
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M12 4v16m8-8H4" />
+                </svg>
+                <span>New Chat</span>
+              </button>
+
+              {/* Categorized Chat History */}
+              <div className="flex-1 overflow-y-auto pr-1 space-y-5">
+                <div>
+                  <div className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Today
+                  </div>
+                  <div className="space-y-1">
+                    {todayHistory.map((item, idx) => (
+                      <button
+                        key={idx}
+                        onClick={() => {
+                          if (window.innerWidth < 768) setSidebarOpen(false);
+                          sendMessage(item);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-xl text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-indigo-600 flex items-center gap-2.5 truncate transition"
+                      >
+                        <svg className="w-3.5 h-3.5 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                        </svg>
+                        <span className="truncate">{item}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Previous 7 Days
+                  </div>
+                  <div className="space-y-1">
+                    {prev7DaysHistory.map((item, idx) => (
+                      <button
+                        key={idx}
+                        onClick={() => {
+                          if (window.innerWidth < 768) setSidebarOpen(false);
+                          sendMessage(item);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-xl text-xs text-slate-600 hover:bg-slate-100 hover:text-indigo-600 flex items-center gap-2.5 truncate transition"
+                      >
+                        <svg className="w-3.5 h-3.5 text-slate-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        </svg>
+                        <span className="truncate">{item}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* User Profile Snippet & Settings Toggle */}
+              <div className="pt-3 mt-3 border-t border-slate-200 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-full bg-indigo-100 text-indigo-600 font-semibold text-xs flex items-center justify-center border border-indigo-200">
+                    AZ
+                  </div>
+                  <div className="leading-tight">
+                    <div className="text-xs font-semibold text-slate-800">Yusufjon</div>
+                    <div className="text-[11px] text-slate-400">Pro Workspace</div>
+                  </div>
+                </div>
+                <button
+                  onClick={handleNewChat}
+                  title="Settings & Reset"
+                  className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </aside>
+
+          {/* ==================== MAIN CHAT WINDOW ==================== */}
+          <div className="flex-1 flex flex-col h-full overflow-hidden">
+            {/* Top Header */}
+            <header className="h-14 sm:h-16 bg-white/80 backdrop-blur-md border-b border-slate-200 px-2 sm:px-6 flex items-center justify-between shrink-0 z-10 gap-1 sm:gap-3">
+              <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
+                {!sidebarOpen && (
+                  <button
+                    onClick={() => setSidebarOpen(true)}
+                    className="p-1.5 sm:p-2 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition shrink-0"
+                    title="Open sidebar"
+                  >
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16" />
+                    </svg>
+                  </button>
+                )}
+
+                {/* Mode Switcher Toggle: Alohida-alohida Chat Oynalari */}
+                <div className="flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200 shrink-0">
+                  <button
+                    onClick={() => setUseLlm(false)}
+                    className={`px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition flex items-center gap-1 sm:gap-1.5 ${
+                      !useLlm
+                        ? "bg-white text-indigo-700 shadow-2xs"
+                        : "text-slate-500 hover:text-slate-800"
+                    }`}
+                    title="100% lokal O'zbekiston qonunlari bazasidan to'g'ridan-to'g'ri chiqarish (Alohida chat oynasi)"
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0 ${loadingByMode.rag ? "animate-ping" : ""}`}></span>
+                    <span className="hidden sm:inline">⚡ Toza RAG (LLMsiz)</span>
+                    <span className="sm:hidden">⚡ RAG</span>
+                    {messagesByMode.rag.length > 0 && (
+                      <span className="ml-0.5 text-[9px] sm:text-[10px] px-1 sm:px-1.5 py-0.2 rounded-full bg-slate-200/80 text-slate-700">
+                        {Math.ceil(messagesByMode.rag.length / 2)}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => setUseLlm(true)}
+                    className={`px-2 sm:px-3 py-1 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition flex items-center gap-1 sm:gap-1.5 ${
+                      useLlm
+                        ? "bg-white text-indigo-700 shadow-2xs"
+                        : "text-slate-500 hover:text-slate-800"
+                    }`}
+                    title="Gemini orqali moddalarni o'qib, o'zbekcha chiroyli tushuntirib berish (Alohida chat oynasi)"
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0 ${loadingByMode.gemini ? "animate-ping" : ""}`}></span>
+                    <span className="hidden sm:inline">✦ Gemini LLM</span>
+                    <span className="sm:hidden">✦ Gemini</span>
+                    {messagesByMode.gemini.length > 0 && (
+                      <span className="ml-0.5 text-[9px] sm:text-[10px] px-1 sm:px-1.5 py-0.2 rounded-full bg-slate-200/80 text-slate-700">
+                        {Math.ceil(messagesByMode.gemini.length / 2)}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Header Action Icons (Share, Clear Chat) */}
+              <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+                <button
+                  onClick={() => navigator.clipboard.writeText(window.location.href)}
+                  className="p-1.5 sm:px-3 sm:py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-medium flex items-center gap-1.5 shadow-2xs transition"
+                  title="Share link"
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+                  </svg>
+                  <span className="hidden sm:inline">Share</span>
+                </button>
+                <button
+                  onClick={handleNewChat}
+                  className="p-1.5 sm:px-3 sm:py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-slate-600 text-xs font-medium flex items-center gap-1.5 shadow-2xs transition"
+                  title="Clear chat"
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                  <span className="hidden sm:inline">Clear</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Chat Stream Area */}
+            <main className="flex-1 overflow-y-auto px-2.5 sm:px-4 md:px-8 py-3 sm:py-6">
+              <div className="max-w-4xl mx-auto space-y-4 sm:space-y-6 pb-28">
+                {messages.length === 0 ? (
+                  /* Empty State Hero — Web Gemini Style */
+                  <div className="pt-6 sm:pt-20 pb-4 sm:pb-8 max-w-2xl mx-auto text-center space-y-2.5 sm:space-y-4 select-none px-2">
+                    <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 via-blue-600 to-violet-500 text-white mx-auto flex items-center justify-center text-xl sm:text-2xl font-bold shadow-lg shadow-indigo-200/80 mb-2 sm:mb-3">
+                      ⚖️
+                    </div>
+                    <h1 className="text-2xl sm:text-3xl md:text-4xl font-bold tracking-tight">
+                      <span className="bg-gradient-to-r from-indigo-600 via-blue-600 to-violet-500 bg-clip-text text-transparent">
+                        Salom, Yusufjon
+                      </span>
+                    </h1>
+                    <p className="text-base sm:text-xl md:text-2xl font-medium text-slate-400 tracking-tight">
+                      Bugun qanday huquqiy masalaga yechim topamiz?
+                    </p>
+                    <p className="text-xs md:text-sm text-slate-400/90 max-w-md mx-auto pt-1 sm:pt-2 italic">
+                      «O'z huquqingizni bilish — erkinligingiz va kelajagingizni himoya qilishning eng qudratli kuchidir.»
+                    </p>
+                    <div className="pt-1 sm:pt-2">
+                      <span className={`inline-flex items-center gap-1.5 px-3 py-0.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-medium border ${
+                        !useLlm
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                          : "bg-indigo-50 text-indigo-700 border-indigo-200"
+                      }`}>
+                        {!useLlm ? "⚡ Toza RAG rejimi faol — lokal bazadan" : "✦ Gemini LLM rejimi faol — moddalar tahlil qilinadi"}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  messages.map((msg, idx) =>
+                    msg.role === "user" ? (
+                      /* User Prompt Pill Card */
+                      <div key={`${activeMode}-${idx}`} className="flex justify-end">
+                        <div className="max-w-[88%] sm:max-w-xl bg-indigo-600 text-white px-3.5 sm:px-5 py-2 sm:py-3 rounded-2xl rounded-tr-xs shadow-xs text-xs sm:text-sm leading-relaxed">
+                          {msg.content}
+                        </div>
+                      </div>
+                    ) : (
+                      /* AI Response Clean White Card */
+                      <div key={`${activeMode}-${idx}`} className="flex items-start gap-2 sm:gap-3.5">
+                        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xs sm:text-sm font-bold shrink-0 shadow-xs mt-1">
+                          ✦
+                        </div>
+                        <div className="flex-1 space-y-2 sm:space-y-3 min-w-0">
+                          <div className="bg-white border border-slate-200 rounded-xl sm:rounded-2xl p-3 sm:p-5 shadow-xs">
+                            {/* Live Re-verifying Indicator */}
+                            {reverifyingIdx === idx ? (
+                              <div className="py-4 sm:py-6 px-3 sm:px-4 rounded-xl bg-amber-50/70 border border-amber-200 text-amber-800 text-xs font-medium flex items-center gap-2.5">
+                                <span className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping shrink-0"></span>
+                                <span>
+                                  Javob qayta tekshirilib, to'g'rilanmoqda...
+                                </span>
+                              </div>
+                            ) : (
+                              <div
+                                className="prose text-xs sm:text-sm text-slate-800 max-w-none leading-relaxed"
+                                dangerouslySetInnerHTML={{ __html: marked.parse(msg.content || "") }}
+                              />
+                            )}
+
+                            {/* Fact-Checking & 1-5 Star Rating Bar */}
+                            <div className={`mt-2.5 sm:mt-3 pt-2 border-t border-slate-100 flex flex-wrap items-center ${feedback[idx] ? "justify-end" : "justify-between"} gap-1.5 sm:gap-2 text-slate-400`}>
+                              {pendingFeedback[idx] ? (
+                                /* 5 sekundlik orqaga sanash va Bekor qilish tugmasi */
+                                <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 text-slate-700 px-2.5 py-1 rounded-xl text-[11px] sm:text-xs font-medium">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping"></span>
+                                  <span>
+                                    {pendingFeedback[idx].verdict === "haqiqat" ? "✅ Haqiqat" : "❌ Noto'g'ri"} ({pendingFeedback[idx].rating}★) saqlanmoqda ({pendingFeedback[idx].secondsLeft}s)...
+                                  </span>
+                                  <button
+                                    onClick={() => handleCancelFeedback(idx)}
+                                    className="ml-1 text-[10px] sm:text-[11px] font-semibold text-rose-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-lg transition shadow-2xs"
+                                  >
+                                    Bekor qilish
+                                  </button>
+                                </div>
+                              ) : (!feedback[idx] || reverifyingIdx === idx) ? (
+                                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                                  {/* 1..5 Star Rating */}
+                                  <div className="flex items-center gap-0.5 bg-slate-50 border border-slate-200 rounded-xl px-2 py-0.5 sm:px-2.5 sm:py-1">
+                                    <span className="text-[10px] sm:text-[11px] text-slate-400 mr-1">Baho:</span>
+                                    {[1, 2, 3, 4, 5].map((star) => {
+                                      const activeRating = feedback[idx]?.rating || 0;
+                                      return (
+                                        <button
+                                          key={star}
+                                          disabled={reverifyingIdx === idx}
+                                          onClick={() =>
+                                            handleRateAnswer(idx, star <= 2 ? "nohaq" : "haqiqat", star)
+                                          }
+                                          className={`text-xs sm:text-sm px-0.5 transition hover:scale-110 ${
+                                            star <= activeRating ? "text-amber-400" : "text-slate-300 hover:text-amber-300"
+                                          }`}
+                                        >
+                                          ★
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {/* Haqiqat Button */}
+                                  <button
+                                    disabled={reverifyingIdx === idx}
+                                    onClick={() => handleRateAnswer(idx, "haqiqat", 5)}
+                                    className="px-2 sm:px-3 py-1 rounded-xl text-[11px] sm:text-xs font-medium border border-slate-200 text-slate-600 bg-white hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-200 transition flex items-center gap-1"
+                                  >
+                                    <span>✅</span>
+                                    <span>Haqiqat</span>
+                                  </button>
+
+                                  {/* Haqiqatga to'g'ri kelmaydi Button */}
+                                  <button
+                                    disabled={reverifyingIdx === idx}
+                                    onClick={() => handleRateAnswer(idx, "nohaq", 1)}
+                                    className="px-2 sm:px-3 py-1 rounded-xl text-[11px] sm:text-xs font-medium border border-slate-200 text-slate-600 bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 transition flex items-center gap-1"
+                                  >
+                                    <span>❌</span>
+                                    <span className="hidden sm:inline">Haqiqatga to'g'ri kelmaydi</span>
+                                    <span className="sm:hidden">Noto'g'ri</span>
+                                  </button>
+                                </div>
+                              ) : null}
+
+                              {/* Copy */}
+                              <div className="flex items-center gap-1">
+                                <button
+                                  onClick={() => handleCopy(msg.content, idx)}
+                                  className="px-2 sm:px-2.5 py-1 rounded-lg hover:bg-slate-100 hover:text-slate-700 text-[11px] sm:text-xs flex items-center gap-1 transition"
+                                >
+                                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                                  </svg>
+                                  <span>{copiedKey === `${activeMode}:${idx}` ? "Copied!" : "Copy"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  )
+                )}
+
+                {loading && (
+                  <div className="flex items-start gap-2 sm:gap-3.5">
+                    <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xs sm:text-sm font-bold shrink-0 animate-pulse">
+                      ✦
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl sm:rounded-2xl px-4 py-3 sm:px-5 sm:py-4 shadow-xs flex items-center gap-2 text-xs text-slate-500">
+                      <span className="w-2 h-2 rounded-full bg-indigo-500 animate-ping"></span>
+                      <span>Korpusdan qidirilmoqda va javob shakllantirilmoqda...</span>
+                    </div>
+                  </div>
+                )}
+
+                <div ref={chatEndRef} />
+              </div>
+            </main>
+
+            {/* ==================== FLOATING BOTTOM INPUT BAR ==================== */}
+            <div className="px-2 sm:px-4 md:px-8 pb-3 sm:pb-5 pt-1.5 sm:pt-2 bg-gradient-to-t from-slate-50 via-slate-50 to-transparent shrink-0">
+              <div className="max-w-3xl mx-auto bg-white border border-slate-200 focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-500/10 rounded-2xl p-1.5 sm:p-2.5 shadow-lg shadow-slate-200/70 flex items-end gap-1.5 sm:gap-2 transition">
+                {/* File Upload Button */}
+                <button
+                  type="button"
+                  title="Attach document"
+                  onClick={() => alert("sukhrobnurali/uzbek-legal-corpus-v1 va Alii2004/lexuz-legislation bazalari ulangan!")}
+                  className="p-2 sm:p-2.5 rounded-xl text-slate-400 hover:text-indigo-600 hover:bg-slate-100 transition shrink-0"
+                >
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
+                  </svg>
+                </button>
+
+                {/* Auto-Expanding Textarea (text-base prevents iOS Safari viewport auto-zoom) */}
+                <textarea
+                  ref={textareaRef}
+                  rows="1"
+                  value={input}
+                  onChange={(e) => {
+                    setInput(e.target.value);
+                    adjustTextarea(e.target);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      sendMessage();
+                    }
+                  }}
+                  placeholder="Savolingizni yozing..."
+                  className="flex-1 max-h-32 sm:max-h-36 bg-transparent resize-none border-0 focus:ring-0 focus:outline-none text-base sm:text-sm text-slate-800 placeholder-slate-400 py-1.5 sm:py-2 px-1 leading-relaxed"
+                />
+
+                {/* Voice Input Button */}
+                <button
+                  type="button"
+                  title="Voice input"
+                  className="p-2 sm:p-2.5 rounded-xl text-slate-400 hover:text-indigo-600 hover:bg-slate-100 transition shrink-0"
+                >
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
+                  </svg>
+                </button>
+
+                {/* Active Send Button */}
+                <button
+                  type="button"
+                  disabled={!input.trim() || loading}
+                  onClick={() => sendMessage()}
+                  className={`p-2 sm:p-2.5 rounded-xl font-medium transition shrink-0 flex items-center justify-center ${
+                    input.trim() && !loading
+                      ? "bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-200"
+                      : "bg-slate-100 text-slate-300 cursor-not-allowed"
+                  }`}
+                >
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M5 12h14M12 5l7 7-7 7" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
+
